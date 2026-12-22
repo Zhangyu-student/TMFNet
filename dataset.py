@@ -1,256 +1,152 @@
-import torch.utils.data as data
-from PIL import Image
-from torchvision.datasets import VisionDataset
-from typing import Any, Callable, Optional, Tuple
-from base_dataset import get_params, get_transform
-import os
-import glob
+"""Aligned RGB triplets and clear references for the two TMFNet benchmarks."""
+from pathlib import Path
+
 import numpy as np
+from PIL import Image
+import tifffile
 import torch
-import tifffile as tiff
+from torch.utils.data import Dataset, random_split
 
-IMG_EXTENSIONS = [
-    '.jpg', '.JPG', '.jpeg', '.JPEG',
-    '.png', '.PNG', '.ppm', '.PPM', '.bmp', '.BMP',
-]
-
-
-def is_image_file(filename):
-    return any(filename.endswith(extension) for extension in IMG_EXTENSIONS)
+SPLITS = Path(__file__).resolve().parent / "splits"
+NEW_TILES = SPLITS / "sen2_mtc_new"
+MODES = ("train", "val", "test")
+DATASETS = ("old_multi", "new_multi")
 
 
-def make_dataset(dir):
-    if os.path.isfile(dir):
-        images = [i for i in np.genfromtxt(
-            dir, dtype=np.str, encoding='utf-8')]
+def read_frame(path, dataset):
+    """Return a contiguous, normalized [3, H, W] tensor in RGB order."""
+    if dataset == "old_multi":
+        with Image.open(path) as im:
+            rgb = np.array(im.convert("RGB"), dtype=np.float32) / 255.0
+    elif dataset == "new_multi":
+        data = tifffile.imread(path)
+        if data.ndim != 3 or data.shape[-1] not in (3, 4):
+            raise ValueError(f"Expected an HWC TIFF with 3 or 4 bands at {path}, got {data.shape}")
+        rgb = data[..., :3].astype(np.float32) / 10000.0
     else:
-        images = []
-        assert os.path.isdir(dir), '%s is not a valid directory' % dir
-        for root, _, fnames in sorted(os.walk(dir)):
-            for fname in sorted(fnames):
-                if is_image_file(fname):
-                    path = os.path.join(root, fname)
-                    images.append(path)
-
-    return images
+        raise ValueError(f"Unknown dataset: {dataset}")
+    if not np.isfinite(rgb).all():
+        raise ValueError(f"Non-finite input in {path}")
+    return torch.from_numpy(rgb).permute(2, 0, 1).contiguous().sub_(0.5).div_(0.5)
 
 
-def pil_loader(path):
-    return Image.open(path).convert('RGB')
+def read_triplet(paths, dataset):
+    if len(paths) != 3:
+        raise ValueError("Provide three aligned observations in temporal order")
+    frames = [read_frame(p, dataset) for p in paths]
+    height, width = frames[0].shape[-2:]
+    if any(x.shape != frames[0].shape for x in frames) or height % 4 or width % 4:
+        raise ValueError("All frames must have the same size with dimensions divisible by four")
+    return torch.stack(frames)
 
-class Sen2_MTC_New_Multi(data.Dataset):
-    def __init__(self, data_root, mode='train'):
-        self.data_root = data_root
-        self.mode = mode
-        self.filepair = []
-        self.image_name = []
 
-        if mode == 'train':
-            self.tile_list = np.loadtxt(os.path.join(
-                self.data_root, 'train.txt'), dtype=str)
-        elif mode == 'val':
-            self.data_augmentation = None
-            self.tile_list = np.loadtxt(
-                os.path.join(self.data_root, 'val.txt'), dtype=str)
-        elif mode == 'test':
-            self.data_augmentation = None
-            self.tile_list = np.loadtxt(
-                os.path.join(self.data_root, 'test.txt'), dtype=str)
-        for tile in self.tile_list:
-            image_name_list = [image_name.split('.')[0] for image_name in os.listdir(
-                os.path.join(self.data_root, 'Sen2_MTC', tile, 'cloudless'))]
+def _new_tiles(folder):
+    splits = {}
+    seen = set()
+    for split in MODES:
+        file = Path(folder) / f"{split}.txt"
+        tiles = file.read_text(encoding="utf-8-sig").split()
+        if not tiles or any(not tile.replace("_", "").replace("-", "").isalnum() for tile in tiles):
+            raise ValueError(f"Expected tile identifiers in {file}")
+        if len(set(tiles)) != len(tiles) or seen.intersection(tiles):
+            raise ValueError(f"Duplicate or overlapping tile IDs in {file}")
+        seen.update(tiles)
+        splits[split] = tiles
+    return splits
 
-            for image_name in image_name_list:
-                image_cloud_path0 = os.path.join(
-                    self.data_root, 'Sen2_MTC', tile, 'cloud', image_name + '_0.tif')
-                image_cloud_path1 = os.path.join(
-                    self.data_root, 'Sen2_MTC', tile, 'cloud', image_name + '_1.tif')
-                image_cloud_path2 = os.path.join(
-                    self.data_root, 'Sen2_MTC', tile, 'cloud', image_name + '_2.tif')
-                image_cloudless_path = os.path.join(
-                    self.data_root, 'Sen2_MTC', tile, 'cloudless', image_name + '.tif')
 
-                self.filepair.append(
-                    [image_cloud_path0, image_cloud_path1, image_cloud_path2, image_cloudless_path])
-                self.image_name.append(image_name)
-
-        self.augment_rotation_param = np.random.randint(
-            0, 4, len(self.filepair))
-        self.augment_flip_param = np.random.randint(0, 3, len(self.filepair))
-        self.index = 0
-
-    def __getitem__(self, index):
-        cloud_image_path0, cloud_image_path1, cloud_image_path2 = self.filepair[
-            index][0], self.filepair[index][1], self.filepair[index][2]
-        cloudless_image_path = self.filepair[index][3]
-        image_cloud0 = self.image_read(cloud_image_path0)
-        image_cloud1 = self.image_read(cloud_image_path1)
-        image_cloud2 = self.image_read(cloud_image_path2)
-        image_cloudless = self.image_read(cloudless_image_path)
-
-        # return [image_cloud0, image_cloud1, image_cloud2], image_cloudless, self.image_name[index]
-        ret = {}
-        ret['gt_image'] = image_cloudless[:3, :, :]
-        ret['cond_image'] = torch.cat([image_cloud0[:3, :, :].unsqueeze(0), image_cloud1[:3, :, :].unsqueeze(0),
-                                       image_cloud2[:3, :, :].unsqueeze(0)], dim=0)
-        ret['path'] = self.image_name[index]+".png"
-        return ret
+class _Triplets(Dataset):
+    def __init__(self, dataset, samples, augment=False):
+        self.dataset_name = dataset
+        self.samples = samples
+        self.augment = augment
+        if not samples:
+            raise ValueError(f"No {dataset} samples found. Check the dataset root and split.")
+        names = [ref.stem for _, ref in samples]
+        if len(set(names)) != len(names):
+            raise ValueError("Each sample needs a unique target filename")
+        for frames, ref in samples:
+            for path in (*frames, ref):
+                if not path.is_file():
+                    raise FileNotFoundError(path)
+        if augment:
+            self.rotations = np.random.randint(0, 4, len(samples))
+            self.flips = np.random.randint(0, 3, len(samples))
 
     def __len__(self):
-        return len(self.filepair)
+        return len(self.samples)
 
-    def image_read(self, image_path):
-        img = tiff.imread(image_path)
-        img = (img / 1.0).transpose((2, 0, 1))
+    def __getitem__(self, index):
+        paths, target = self.samples[index]
+        images = read_triplet(paths, self.dataset_name)
+        gt = read_frame(target, self.dataset_name)
+        if gt.shape != images[0].shape:
+            raise ValueError(f"Target size mismatch at {target}")
+        if self.augment:
+            # All frames and the reference receive the same spatial transform.
+            group = torch.cat((images, gt.unsqueeze(0)))
+            axis = int(self.flips[index])
+            if axis:
+                group = group.flip(axis + 1)
+            group = torch.rot90(group, int(self.rotations[index]), (-2, -1))
+            images, gt = group[:3], group[3]
+        return {"cond_image": images, "gt_image": gt, "path": target.stem + ".png"}
 
-        if self.mode == 'train':
-            if not self.augment_flip_param[self.index // 4] == 0:
-                img = np.flip(img, self.augment_flip_param[self.index // 4])
-            if not self.augment_rotation_param[self.index // 4] == 0:
-                img = np.rot90(
-                    img, self.augment_rotation_param[self.index // 4], (1, 2))
-            self.index += 1
 
-        if self.index // 4 >= len(self.filepair):
-            self.index = 0
+class MultipleDataset(_Triplets):
+    """Sen2_MTC_Old. Match each JPEG triplet to its target by filename."""
+    def __init__(self, data_root, band=3):
+        if band != 3:
+            raise ValueError("Released TMFNet checkpoints use RGB inputs")
+        root = Path(data_root)
+        if (root / "multipleImage").is_dir():
+            root = root / "multipleImage"
+        targets = sorted((root / "clear").glob("*.jpg"), key=lambda p: p.name)
+        samples = [([root / "cloudy" / f"{p.stem}_{t}.jpg" for t in range(3)], p)
+                   for p in targets]
+        super().__init__("old_multi", samples)
 
-        image = torch.from_numpy((img.copy())).float()
-        image = image / 10000.0
-        mean = torch.as_tensor([0.5, 0.5, 0.5, 0.5],
-                               dtype=image.dtype, device=image.device)
-        std = torch.as_tensor([0.5, 0.5, 0.5, 0.5],
-                              dtype=image.dtype, device=image.device)
-        if mean.ndim == 1:
-            mean = mean.view(-1, 1, 1)
-        if std.ndim == 1:
-            std = std.view(-1, 1, 1)
-        image.sub_(mean).div_(std)
 
-        return image
+class Sen2_MTC_New_Multi(_Triplets):
+    """Sen2_MTC_New. Split lists identify tiles, not individual patches."""
+    def __init__(self, data_root, mode="train", split_dir=None):
+        if mode not in MODES:
+            raise ValueError(f"Invalid split: {mode}")
+        self.mode = mode
+        self.tile_list = _new_tiles(split_dir or NEW_TILES)[mode]
+        samples = []
+        for tile in self.tile_list:
+            folder = Path(data_root) / "Sen2_MTC" / tile
+            targets = sorted((folder / "cloudless").glob("*.tif"), key=lambda p: p.name)
+            if not targets:
+                raise FileNotFoundError(f"No clear references in {folder / 'cloudless'}")
+            for target in targets:
+                paths = [folder / "cloud" / f"{target.stem}_{i}.tif" for i in range(3)]
+                samples.append((paths, target))
+        super().__init__("new_multi", samples, augment=mode == "train")
 
-class MultipleDataset(VisionDataset):
 
-    SUBFOLDERS = ("cloudy", "clear")
-
-    def __init__(
-        self,
-        data_root: str,
-        band: int = 4,
-        transform: Optional[Callable] = None,
-        target_transform: Optional[Callable] = None,
-        transforms: Optional[Callable] = None,
-    ) -> None:
-        super().__init__(data_root, transform, target_transform, transforms)
-        root = data_root
-        self.band = band
-
-        cloudy_0_rgb_pathname = os.path.join(
-            root, self.SUBFOLDERS[0], "*_0.jpg")
-        cloudy_1_rgb_pathname = os.path.join(
-            root, self.SUBFOLDERS[0], "*_1.jpg")
-        cloudy_2_rgb_pathname = os.path.join(
-            root, self.SUBFOLDERS[0], "*_2.jpg")
-
-        cloudy_0_ir_pathname = os.path.join(
-            root, self.SUBFOLDERS[0], "*_0_ir.jpg")
-        cloudy_1_ir_pathname = os.path.join(
-            root, self.SUBFOLDERS[0], "*_1_ir.jpg")
-        cloudy_2_ir_pathname = os.path.join(
-            root, self.SUBFOLDERS[0], "*_2_ir.jpg")
-
-        clear_pathname = os.path.join(root, self.SUBFOLDERS[1], "*")
-
-        self.cloudy_0_rgb_paths = sorted(glob.glob(cloudy_0_rgb_pathname))
-        self.cloudy_1_rgb_paths = sorted(glob.glob(cloudy_1_rgb_pathname))
-        self.cloudy_2_rgb_paths = sorted(glob.glob(cloudy_2_rgb_pathname))
-
-        self.cloudy_0_ir_paths = sorted(glob.glob(cloudy_0_ir_pathname))
-        self.cloudy_1_ir_paths = sorted(glob.glob(cloudy_1_ir_pathname))
-        self.cloudy_2_ir_paths = sorted(glob.glob(cloudy_2_ir_pathname))
-
-        self.clear_paths = sorted(glob.glob(clear_pathname))
-
-    def __getitem__(self, index: int) -> Tuple[Any, Any]:
-        cloudy_0_rgb = Image.open(
-            self.cloudy_0_rgb_paths[index]).convert('RGB')
-        cloudy_1_rgb = Image.open(
-            self.cloudy_1_rgb_paths[index]).convert('RGB')
-        cloudy_2_rgb = Image.open(
-            self.cloudy_2_rgb_paths[index]).convert('RGB')
-
-        if self.band == 4:
-            cloudy_0_ir = Image.open(
-                self.cloudy_0_ir_paths[index]).convert('RGB')
-            cloudy_1_ir = Image.open(
-                self.cloudy_1_ir_paths[index]).convert('RGB')
-            cloudy_2_ir = Image.open(
-                self.cloudy_2_ir_paths[index]).convert('RGB')
-        else:
-            pass
-
-        clear = Image.open(self.clear_paths[index]).convert('RGB')
-
-        params = get_params(size=clear.size)
-        transform_params = get_transform(self.band, params)
-
-        cloudy_0_rgb_tensor = transform_params(cloudy_0_rgb)
-        cloudy_1_rgb_tensor = transform_params(cloudy_1_rgb)
-        cloudy_2_rgb_tensor = transform_params(cloudy_2_rgb)
-        if self.band == 4:
-            cloudy_0_ir_tensor = transform_params(cloudy_0_ir)[:1, ...]
-            cloudy_1_ir_tensor = transform_params(cloudy_1_ir)[:1, ...]
-            cloudy_2_ir_tensor = transform_params(cloudy_2_ir)[:1, ...]
-        else:
-            cloudy_0_ir_tensor = None
-            cloudy_1_ir_tensor = None
-            cloudy_2_ir_tensor = None
-        clear_tensor = transform_params(clear)
-
-        cloudy_0 = torch.cat(
-            [i for i in [cloudy_0_rgb_tensor, cloudy_0_ir_tensor] if i is not None])
-        cloudy_1 = torch.cat(
-            [i for i in [cloudy_1_rgb_tensor, cloudy_1_ir_tensor] if i is not None])
-        cloudy_2 = torch.cat(
-            [i for i in [cloudy_2_rgb_tensor, cloudy_2_ir_tensor] if i is not None])
-
-        clear = clear_tensor
-
-        ret = {}
-        ret['gt_image'] = clear
-        ret['cond_image'] = torch.cat([cloudy_0.unsqueeze(0), cloudy_1.unsqueeze(0),
-                                       cloudy_2.unsqueeze(0)], dim=0)
-        ret['path'] = self.clear_paths[index].replace("jpg",'png')
-
-        return ret
-
-    def __len__(self) -> int:
-        return len(self.clear_paths)
-
-if __name__ == "__main__":
-    import matplotlib.pyplot as plt
-    for item in MultipleDataset(root="F:\多时相云修复数据集\multipleImage", band=3):
-        print(item["cond_image"].shape, item["cond_image"].dtype)
-        print(item["gt_image"].shape, item["gt_image"].dtype)
-        print(item["path"].replace("\\", "/"))
-
-        plt.figure(figsize=(8, 32), dpi=300)
-
-        plt.subplot(1, 4, 1)
-        plt.title("cond_image_0")
-        plt.imshow(item["cond_image"][0, ...].permute(1, 2, 0)*0.5+0.5)
-
-        plt.subplot(1, 4, 2)
-        plt.title("cond_image_1")
-        plt.imshow(item["cond_image"][1, ...].permute(1, 2, 0)*0.5+0.5)
-
-        plt.subplot(1, 4, 3)
-        plt.title("cond_image_2")
-        plt.imshow(item["cond_image"][2, ...].permute(1, 2, 0)*0.5+0.5)
-
-        plt.subplot(1, 4, 4)
-        plt.title("gt_image")
-        plt.imshow(item["gt_image"].permute(1, 2, 0)*0.5+0.5)
-
-        plt.savefig("paired.png", bbox_inches="tight")
-
-        break
+def load_split(dataset, data_root, split, split_dir=None):
+    """Select a benchmark partition. Only the New training partition is augmented."""
+    if split not in MODES:
+        raise ValueError(f"Invalid split: {split}")
+    if dataset == "old_multi":
+        if split_dir is not None:
+            raise ValueError("Custom tile lists apply only to new_multi")
+        full = MultipleDataset(data_root, band=3)
+        if len(full) != 3130:
+            raise ValueError(f"Expected 3,130 Old groups, found {len(full)}")
+        parts = random_split(full, [2504, 313, 313], generator=torch.Generator().manual_seed(2022))
+        test_ids = {full.samples[i][1].stem for i in parts[2].indices}
+        expected = (SPLITS / "sen2_mtc_old_test_ids.txt").read_text().split()
+        if test_ids != set(expected):
+            raise ValueError("Old files do not produce the archived 313 test IDs")
+        return parts[MODES.index(split)]
+    if dataset == "new_multi":
+        subset = Sen2_MTC_New_Multi(data_root, mode=split, split_dir=split_dir)
+        if split == "test" and Path(split_dir or NEW_TILES).resolve() == NEW_TILES.resolve():
+            expected = (SPLITS / "sen2_mtc_new_test_ids.txt").read_text().split()
+            if {target.stem for _, target in subset.samples} != set(expected):
+                raise ValueError("New files do not match the archived 687 test IDs")
+        return subset
+    raise ValueError(f"Unknown dataset: {dataset}")

@@ -1,0 +1,12 @@
+torch>=2.6
+torchvision
+numpy
+Pillow
+tifffile
+scikit-image
+matplotlib
+tensorboard
+tqdm
+lpips
+clean-fid
+ptflops

@@ -1,213 +1,75 @@
 # TMFNet
 
-Official implementation of **TMFNet (TemporalMambaFusionNet)** for three-temporal optical remote sensing cloud removal.
+**[TemporalMambaFusionNet: Cloud-Aware Selective Temporal Fusion for Multitemporal Remote Sensing Cloud Removal](https://doi.org/10.1109/LGRS.2026.3687583)**
 
-TMFNet performs pixel-wise temporal fusion over multi-temporal observations and reconstructs a cloud-free target image with a lightweight Mamba-style selective state update design.
+Yu Zhang, Hairong Tang, Lijia Huang, and Peng Zhang
 
-## Paper
+*IEEE Geoscience and Remote Sensing Letters* (GRSL), vol. 23, Art. 6009105, 2026
 
-This work has been published in **IEEE Geoscience and Remote Sensing Letters (GRSL)**.
+[Paper](https://ieeexplore.ieee.org/document/11495197) · [Weights](https://github.com/Zhangyu-student/TMFNet/releases/tag/v1.0.0) · [Quick start](#quick-start) · [Experiments](REPRODUCE.md) · [Citation](#citation)
 
-**Title:** TemporalMambaFusionNet: Cloud-Aware Selective Temporal Fusion for Multi-Temporal Remote Sensing Cloud Removal
+TMFNet reconstructs a clear RGB image from **three aligned optical observations** of the same scene. It learns to suppress cloud-affected observations at each location. Inference requires only the three input images.
 
-**Authors:** Yu Zhang, Hairong Tang, Lijia Huang, and Peng Zhang
+![TMFNet architecture with a shared encoder, cloud-aware temporal fusion and a reconstruction decoder](assets/architecture.png)
 
-**Journal:** IEEE Geoscience and Remote Sensing Letters, Volume 23
+A shared encoder extracts spatial features for each date. The cloud-aware head estimates per-date suppression maps. Confidence-weighted temporal fusion combines the skip features, while a selective state-space module processes the sequence of deep features at each pixel. The decoder integrates information from both paths. The temporal module runs in PyTorch without a separate Mamba extension.
 
-**Article Sequence Number:** 6009105
+## Results and checkpoints
 
-**Date of Publication:** 28 April 2026
+The table gives the values reported in the paper. See the [verification results and reference-image conventions](REPRODUCE.md#release-verification) for measurements on the released checkpoints.
 
-**DOI:** [10.1109/LGRS.2026.3687583](https://doi.org/10.1109/LGRS.2026.3687583)
+| Dataset | Test groups | PSNR ↑ (dB) | SSIM ↑ | LPIPS ↓ | FID ↓ | Checkpoint |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Sen2_MTC_Old | 313 | 28.3581 | 0.8610 | 0.3099 | 88.8201 | [TMFNet_old.pth](https://github.com/Zhangyu-student/TMFNet/releases/download/v1.0.0/TMFNet_old.pth) |
+| Sen2_MTC_New | 687 | 18.8935 | 0.6669 | 0.3048 | 86.5727 | [TMFNet_new.pth](https://github.com/Zhangyu-student/TMFNet/releases/download/v1.0.0/TMFNet_new.pth) |
 
-## Highlights
+Both weights are included in [pretrained/](pretrained/). Each file contains 125 float32 parameter tensors with 4,570,086 values. The paper reports 57.56 G MACs for three 256 × 256 RGB inputs.
 
-- Three-temporal cloud removal framework for optical remote sensing imagery
-- Pixel-wise temporal fusion with a lightweight selective state update module
-- Support for training, inference, quantitative evaluation, and visualization
-- Includes the core code for model training, inference, and evaluation
+**Use the matching dataset option.** Old uses the middle temporal state and New averages the temporal states. These settings reproduce the archived predictions and are absent from the weight files. The loader checks the [SHA-256 digests](pretrained/SHA256SUMS) to detect swapped release files and loads the model strictly.
 
-## Repository Structure
+## Quick start
 
-```text
-.
-|-- models/                  # TMFNet and ablation model variants
-|-- pretrained/              # pretrained checkpoints
-|-- main_tmp.py              # training entry
-|-- test_png.py              # inference entry
-|-- eval.py                  # folder-based evaluation script
-|-- dataset.py               # dataset definitions
-|-- loss.py                  # training losses
-|-- metrics.py               # image quality metrics
-|-- training_utils.py        # optimizer / scheduler / logging helpers
-`-- visualize.py, visualize2.py
-```
-
-## Requirements
-
-- Python 3.8+
-- PyTorch
-- numpy
-- pillow
-- tqdm
-- scikit-image
-- opencv-python
-- tifffile
-
-For evaluation:
-
-- lpips
-- cleanfid
-
-Example:
+Run from the repository root with a PyTorch build suitable for your hardware. The code was tested on Python 3.10 and 3.12, with PyTorch 2.11.
 
 ```bash
-pip install numpy pillow tqdm scikit-image opencv-python tifffile
-pip install lpips cleanfid
+git clone https://github.com/Zhangyu-student/TMFNet.git
+cd TMFNet
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
 ```
 
-Install PyTorch according to your CUDA environment from the official guide:
-
-https://pytorch.org/get-started/locally/
-
-## Data Preparation
-
-The current codebase contains two dataset modes:
-
-- `new_multi`: split-file based dataset using `train.txt`, `val.txt`, and `test.txt`
-- `old_multi`: legacy dataset layout under `multipleImage/`
-
-### `new_multi` expected layout
-
-```text
-your_data_root/
-|-- train.txt
-|-- val.txt
-|-- test.txt
-`-- Sen2_MTC/
-    |-- tile_xxx/
-    |   |-- cloud/
-    |   |   |-- image_0.tif
-    |   |   |-- image_1.tif
-    |   |   `-- image_2.tif
-    |   `-- cloudless/
-    |       `-- image.tif
-    `-- ...
-```
-
-Each sample uses three cloudy observations and one cloud-free target image.
-
-## Training
-
-Training is configured through the `config` dictionary inside `main_tmp.py`.
-
-Before running training, update at least:
-
-- `data_root`
-- `dataset_type`
-- `batch_size`
-- `num_epochs`
-- `save_dir`
-- `vis_dir`
-- `log_file`
-- `pretrained_path`
-
-Run:
+The tests use the bundled weights and require no benchmark download. To restore a scene, replace the example paths with three spatially aligned patches in temporal order. Use 256 × 256 patches for the benchmark setting.
 
 ```bash
-python main_tmp.py
+python predict.py --dataset old_multi --inputs scene_0.jpg scene_1.jpg scene_2.jpg --output results/old
+python predict.py --dataset new_multi --inputs scene_0.tif scene_1.tif scene_2.tif --output results/new --save-attention
 ```
 
-The training script writes outputs such as:
+- `old_multi` reads 8-bit RGB JPEGs. `new_multi` reads the first three channels of HWC TIFFs in RGB order with a digital number scale of 10,000.
+- Each command writes `prediction.png` to a fresh output directory. Add `--save-attention` for three grayscale suppression maps. Brighter pixels indicate stronger suppression.
+- CUDA is selected when available. Use `--device cpu` for CPU inference or `--checkpoint PATH` to load your own state dictionary.
 
-- checkpoints to `save_dir`
-- visualizations to `vis_dir`
-- CSV logs to `log_file`
-- TensorBoard logs to `log_dir`
+## Qualitative results
 
-## Inference
+![Three cloudy observations, suppression maps, reconstructions and enlarged regions from Sen2_MTC_New](assets/sen2_mtc_new.png)
 
-Inference is provided in `test_png.py`.
-
-Before running, update the `config` dictionary at the bottom of the file:
-
-- `model_path`
-- `data_root`
-- `save_dir`
-- `batch_size`
-- `device`
-- `visualize_attention`
-
-Run:
-
-```bash
-python test_png.py
-```
-
-The script saves:
-
-- restored PNG images
-- ground-truth PNG images
-- per-image metric records
-- FID folders for generated and real samples
-
-## Evaluation
-
-Folder-based quantitative evaluation is provided in `eval.py`.
-
-Before running, update:
-
-- `gt_dir`
-- `pred_dir`
-- `output_dir`
-- `lpips_net`
-- `workers`
-- `use_cpu`
-
-Run:
-
-```bash
-python eval.py
-```
-
-Reported metrics:
-
-- PSNR
-- SSIM
-- SAM
-- LPIPS
-- FID
-
-Evaluation outputs are written to `output_dir`, including:
-
-- `detailed_metrics.csv`
-- `summary_metrics.txt`
-- `config.json`
-
-## Pretrained Weights
-
-Place released checkpoints in `pretrained/`.
-
-The repository currently includes a local checkpoint path reference:
-
-- `pretrained/TMFNet_new.pth`
+[View Sen2_MTC_Old examples](assets/sen2_mtc_old.png) · [Dataset layouts, training and paired evaluation](REPRODUCE.md)
 
 ## Citation
 
-If you use this repository, please cite:
-
 ```bibtex
-@article{tmfnet_grsl_2026,
-  title   = {TemporalMambaFusionNet: Cloud-Aware Selective Temporal Fusion for Multi-Temporal Remote Sensing Cloud Removal},
+@article{zhang2026tmfnet,
   author  = {Zhang, Yu and Tang, Hairong and Huang, Lijia and Zhang, Peng},
+  title   = {{TemporalMambaFusionNet}: Cloud-Aware Selective Temporal Fusion for Multitemporal Remote Sensing Cloud Removal},
   journal = {IEEE Geoscience and Remote Sensing Letters},
   year    = {2026},
   volume  = {23},
-  pages   = {6009105},
+  pages   = {1--5},
+  note    = {Art. no. 6009105},
   doi     = {10.1109/LGRS.2026.3687583}
 }
 ```
 
 ## License
 
-This project is released under the MIT License. See [LICENSE](LICENSE) for details.
+The project code is available under the [MIT License](LICENSE).

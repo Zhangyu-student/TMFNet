@@ -1,18 +1,8 @@
-# -*- coding: utf-8 -*-
-"""
-TemporalMambaFusionNet (NEW MODEL)
+"""TemporalMambaFusionNet for cloud removal from aligned RGB observations.
 
-- Input/Output interface matches your WaveDH model:
-    input: [B, T, C, H, W]
-    out:   [B, output_nc, H, W]
-
-Core idea: C1 Pixel-wise temporal sequence fusion (Mamba-like / selective SSM style)
-- For each pixel (h, w), take sequence [f1, f2, f3] of length T
-- Reshape to [B*H*W, T, C] and run a selective state update (TinySelectiveSSMBlock)
-- Use middle token (t = T//2) as fused representation (target-time-centric), then decode.
-
-Option:
-- use_cloud_head=False: no CloudQualityHead, set suppression map sup = 0 everywhere (no suppression).
+The network maps [B, T, C, H, W] to a restored [B, C, H, W] image and
+per-date suppression maps. For released checkpoints use setup_utils.load_model
+to select the matching temporal readout (middle state for Old, mean for New).
 """
 
 from __future__ import annotations
@@ -85,7 +75,7 @@ class TinySelectiveSSMBlock(nn.Module):
     def forward(self, x_seq: torch.Tensor, sup_seq: torch.Tensor = None):
         """
         x_seq:   [N, T, C]
-        sup_seq: [N, T, 1]  (1=clean, 0=cloudy), optional
+        sup_seq: [N, T, 1]  (higher means stronger suppression), optional
         return:  [N, T, C]
         """
         assert x_seq.dim() == 3, f"x_seq must be [N,T,C], got {x_seq.shape}"
@@ -325,8 +315,8 @@ class TemporalMambaFusionNet(nn.Module):
             use_target_token=use_target_token,
         )
 
-        # NOTE: 你原代码里 gate 实际没用上（注释掉了 gate(sup_u)）
-        # 这里保留 module 以便你后面继续扩展；当前融合只用 sup 直接做 conf 权重。
+        # Retained for strict compatibility with both published state dictionaries.
+        # The forward pass weights the skip features directly by confidence.
         self.skip_gate_2 = nn.Sequential(
             nn.Conv2d(2, 16, 3, padding=1),
             nn.GELU(),

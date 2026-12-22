@@ -4,8 +4,8 @@ import torch.nn.functional as F
 
 
 def gaussian(window_size, sigma):
-    gauss = torch.tensor([torch.exp(torch.tensor(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)))
-                          for x in range(window_size)], dtype=torch.float)
+    offset = torch.arange(window_size, dtype=torch.float32) - window_size // 2
+    gauss = torch.exp(-offset.square() / (2 * sigma ** 2))
     return gauss / gauss.sum()
 
 
@@ -21,7 +21,7 @@ def ssim(img1, img2, window_size=11, size_average=True):
     max_val = 1
 
     (_, channel, _, _) = img1.size()
-    window = create_window(window_size, channel).to(img1.device)
+    window = create_window(window_size, channel).to(img1)
 
     mu1 = F.conv2d(img1, window, padding=window_size // 2, groups=channel)
     mu2 = F.conv2d(img2, window, padding=window_size // 2, groups=channel)
@@ -52,7 +52,9 @@ def ssim(img1, img2, window_size=11, size_average=True):
 
 
 class MultiLoss(nn.Module):
-    def __init__(self, device, alpha=0.3, gamma=0.05, delta=0.05):
+    """L1 and SSIM for the published model. Optional terms retain the ablation settings."""
+
+    def __init__(self, device, alpha=0.0, gamma=0.0, delta=1.0):
         super().__init__()
         self.alpha = alpha  # 光谱损失权重
         self.gamma = gamma  # 梯度损失权重
@@ -101,138 +103,17 @@ class MultiLoss(nn.Module):
         return 1 - ssim_value
 
     def forward(self, output, target):
-        # 基础L1损失
-        l1_loss = F.l1_loss(output, target)
-
-        # 光谱损失
-        spec_loss = self.spectral_loss(output, target)
-
-        # 梯度损失
-        grad_loss = self.gradient_loss(output, target)
-
-        # SSIM损失 (1-SSIM)
-        ssim_val_loss = self.ssim_loss(output, target)
-
-        # 组合所有损失项
-        total_loss = (l1_loss +
-                      self.alpha * spec_loss +
-                      self.gamma * grad_loss +
-                      self.delta * ssim_val_loss)
-
-        # 返回损失值字典
-        return total_loss, {
-            "l1_loss": l1_loss.item(),
-            "spec_loss": spec_loss.item(),
-            "grad_loss": grad_loss.item(),
-            "ssim_loss": ssim_val_loss.item()
-        }
-
-
-def main():
-    # 设置随机种子以确保结果可复现
-    torch.manual_seed(42)
-
-    # 检查GPU可用性
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"使用设备: {device}")
-
-    # 创建损失函数实例
-    loss_fn = MultiLoss(device, alpha=0.3, gamma=0.05, delta=0.05)
-    print("损失函数实例创建成功")
-
-    # 模拟输入数据
-    batch_size = 2
-    channels = 3
-    height, width = 256, 256
-
-    # 创建模拟输出 (模型预测)
-    output = torch.rand(batch_size, channels, height, width).to(device)
-    print(f"模拟输出形状: {output.shape}")
-
-    # 创建模拟目标 (真实图像)
-    # 添加一些相关性，使loss计算更有意义
-    target = output.clone().detach()
-    target += torch.randn_like(target) * 0.1  # 添加一些噪声
-    target = torch.clamp(target, 0, 1)  # 确保值在[0,1]范围内
-    print(f"模拟目标形状: {target.shape}")
-
-    print("\n计算损失...")
-
-    # 计算损失
-    total_loss, loss_dict = loss_fn(output, target)
-
-    # 打印结果
-    print("\n损失计算结果:")
-    print(f"总损失: {total_loss.item():.6f}")
-    print(f"L1损失: {loss_dict['l1_loss']:.6f}")
-    print(f"光谱损失: {loss_dict['spec_loss']:.6f}")
-    print(f"梯度损失: {loss_dict['grad_loss']:.6f}")
-    print(f"SSIM损失: {loss_dict['ssim_loss']:.6f}")
-
-    # 测试特殊情况
-    print("\n测试特殊情况 - 相同输入输出:")
-
-    # 输出和目标相同
-    same_loss, same_loss_dict = loss_fn(output, output.clone())
-
-    print(f"总损失 (相同输入输出): {same_loss.item():.6f}")
-    print(f"L1损失 (相同输入输出): {same_loss_dict['l1_loss']:.6f} (应为0)")
-    print(f"光谱损失 (相同输入输出): {same_loss_dict['spec_loss']:.6f} (应为0)")
-    print(f"梯度损失 (相同输入输出): {same_loss_dict['grad_loss']:.6f} (应为0)")
-    print(f"SSIM损失 (相同输入输出): {same_loss_dict['ssim_loss']:.6f} (应为0)")
-
-    # 测试完全不同的输入
-    print("\n测试特殊情况 - 完全不同的输入输出:")
-
-    random_target = torch.rand(batch_size, channels, height, width).to(device)
-    random_loss, random_loss_dict = loss_fn(output, random_target)
-
-    print(f"总损失 (完全不同的输入输出): {random_loss.item():.6f} (应较大)")
-    print(f"L1损失 (完全不同的输入输出): {random_loss_dict['l1_loss']:.6f} (应约为0.5)")
-    print(f"光谱损失 (完全不同的输入输出): {random_loss_dict['spec_loss']:.6f} (应较大)")
-    print(f"梯度损失 (完全不同的输入输出): {random_loss_dict['grad_loss']:.6f} (应较大)")
-    print(f"SSIM损失 (完全不同的输入输出): {random_loss_dict['ssim_loss']:.6f} (应接近1)")
-
-    # 测试数据类型一致性
-    print("\n测试数据类型一致性:")
-    print(f"总损失类型: {type(total_loss)} (应为torch.Tensor)")
-    print(f"损失字典值类型: {type(loss_dict['l1_loss'])} (应为float)")
-
-    # 测试数值稳定性
-    print("\n测试数值稳定性 - 零输入:")
-
-    zero_output = torch.zeros(batch_size, channels, height, width).to(device)
-    zero_target = torch.zeros_like(zero_output)
-    zero_loss, zero_loss_dict = loss_fn(zero_output, zero_target)
-
-    print(f"零输入的总损失: {zero_loss.item():.6f} (应为0)")
-
-    # 测试梯度计算
-    print("\n测试梯度计算:")
-
-    # 创建一个简单的模型
-    class SimpleModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.conv = nn.Conv2d(3, 3, 3, padding=1)
-
-        def forward(self, x):
-            return torch.sigmoid(self.conv(x))
-
-    model = SimpleModel().to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-
-    # 前向传播
-    pred = model(output)
-    loss, _ = loss_fn(pred, target)
-
-    # 反向传播
-    optimizer.zero_grad()
-    loss.backward()
-    optimizer.step()
-
-    print("梯度计算完成，无错误")
-
-
-if __name__ == "__main__":
-    main()
+        total = F.l1_loss(output, target)
+        components = {"l1_loss": total.item()}
+        terms = (
+            ("spec_loss", self.alpha, self.spectral_loss),
+            ("grad_loss", self.gamma, self.gradient_loss),
+            ("ssim_loss", self.delta, self.ssim_loss),
+        )
+        for name, weight, compute in terms:
+            # Do not build the inactive loss graph. Zero times NaN is still NaN.
+            if weight:
+                value = compute(output, target)
+                total = total + weight * value
+                components[name] = value.item()
+        return total, components

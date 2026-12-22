@@ -1,14 +1,33 @@
-# === runtime artifacts / results ===
-checkpoints/
+# Python, editors, logs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.idea/
+*.log
 logs/
+runs/
 script/
+
+# Local imagery and generated artifacts
+data/
+datasets/
+multipleImage/
+Sen2_MTC/
+*.tif
+*.tiff
+inference_results*/
+evaluation_results*/
+comparison_results/
+results/
+outputs/
+visualizations/
 ablation_ssim_weight/
 
-comparison_results/
-evaluation_results/
-
-# 你的 inference_results 有很多变体：inference_results / inference_results_old / inference_results_xxx
-inference_results*/
-*_results/.idea/
-inception-2015-12-05.pt
-.idea/
+# Keep only the two released state dictionaries
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+!pretrained/TMFNet_new.pth
+!pretrained/TMFNet_old.pth

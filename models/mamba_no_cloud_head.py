@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-TemporalMambaFusionNet (NEW MODEL)
+TemporalMambaFusionNet cloud-head ablation
 
-- Input/Output interface matches your WaveDH model:
+Input and output shapes
     input: [B, T, C, H, W]
     out:   [B, output_nc, H, W]
 
 Core idea: C1 Pixel-wise temporal sequence fusion (Mamba-like / selective SSM style)
 - For each pixel (h, w), take sequence [f1, f2, f3] of length T
 - Reshape to [B*H*W, T, C] and run a selective state update (TinySelectiveSSMBlock)
-- Use middle token (t = T//2) as fused representation (target-time-centric), then decode.
+- Select the middle state or temporal mean according to use_target_token.
 
 Option:
 - use_cloud_head=False: no CloudQualityHead, set suppression map sup = 0 everywhere (no suppression).

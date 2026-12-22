@@ -2,7 +2,7 @@
 """
 TemporalMambaFusionNet (TMFNet) + Ablation Switch (w/o PTF-SSM -> Avg Fusion)
 
-- Input/Output interface matches your WaveDH model:
+Input and output shapes
     input: [B, T, C, H, W]
     out:   [B, output_nc, H, W]
 
